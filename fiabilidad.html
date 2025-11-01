@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>ISO 25023 – Analizador de Fiabilidad desde logs (Nginx + Laravel)</title>
+  <style>
+    :root{
+      --bg:#0b1220; --panel:#11182a; --muted:#9aa5b1; --text:#e6eef8; --accent:#5eead4; --bad:#ef4444; --good:#22c55e; --warn:#f59e0b;
+    }
+    *{box-sizing:border-box}
+    body{margin:0;background:linear-gradient(180deg,#0a1020,#0b132b);color:var(--text);font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,Ubuntu,Cantarell,Noto Sans,sans-serif}
+    header{padding:20px 16px;border-bottom:1px solid #23304d;background:rgba(17,24,42,.7);backdrop-filter:blur(6px);position:sticky;top:0;z-index:10}
+    h1{margin:0;font-size:20px;letter-spacing:.2px}
+    main{padding:18px;max-width:1200px;margin:0 auto}
+    .grid{display:grid;gap:14px}
+    .cols-2{grid-template-columns:1fr 1fr}
+    .panel{background:var(--panel);border:1px solid #223052;border-radius:16px;padding:14px}
+    .panel h2{margin:.2rem 0 .8rem;font-size:15px;color:#cde3ff}
+    label{display:block;margin:.35rem 0 .15rem;color:#c2d3ea}
+    input[type="file"],input[type="text"],input[type="number"],textarea,select{width:100%;padding:10px;border-radius:12px;background:#0b1120;border:1px solid #223052;color:var(--text)}
+    .row{display:flex;gap:10px;flex-wrap:wrap}
+    .row > *{flex:1}
+    button{border:0;border-radius:12px;padding:10px 14px;cursor:pointer}
+    .btn{background:#1f2a44;color:#dff7ff;border:1px solid #2b3b63}
+    .btn:hover{filter:brightness(1.05)}
+    .btn.primary{background:linear-gradient(135deg,#0ea5e9,#14b8a6);color:#04202b}
+    .btn.ghost{background:transparent;border:1px dashed #2b3b63}
+    .cards{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+    .card{background:#0b1120;border:1px solid #223052;border-radius:16px;padding:12px}
+    .metric{font-size:26px;font-weight:700}
+    .muted{color:var(--muted)}
+    .ok{color:var(--good)} .bad{color:var(--bad)} .warn{color:var(--warn)}
+    table{width:100%;border-collapse:collapse}
+    th,td{padding:8px;border-bottom:1px solid #223052;text-align:left}
+    th{position:sticky;top:0;background:#0f162a}
+    .kbd{font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;background:#0b1120;border:1px solid #223052;border-radius:8px;padding:2px 6px}
+    footer{opacity:.7;text-align:center;padding:20px}
+    .note{font-size:12px;color:#a6b3c4}
+    .chip{display:inline-block;padding:2px 8px;border-radius:999px;background:#0b1120;border:1px solid #223052;margin-right:6px}
+    .pill{border-radius:999px;padding:2px 8px;border:1px solid #223052}
+    .nowrap{white-space:nowrap}
+    @media (max-width:900px){.cols-2{grid-template-columns:1fr}.cards{grid-template-columns:1fr 1fr}}
+    @media (max-width:600px){.cards{grid-template-columns:1fr}}
+    .small{font-size:12px}
+    details{margin-top:.35rem}
+  </style>
+</head>
+<body>
+  <header>
+    <h1>ISO 25023 · Fiabilidad desde logs (Nginx & Laravel)</h1>
+    <div class="note">Calcula RMa‑3‑G (Failure rate), RAv‑1‑G (System availability), RFt‑3‑S (Mean fault notification time) y RRe‑1‑G (Mean recovery time) de forma local, sin subir datos.</div>
+  </header>
+
+  <main class="grid">
+
+    <section class="panel">
+      <h2>1) Cargar logs</h2>
+      <div class="grid cols-2">
+        <div>
+          <label>Logs de Nginx / reverse‑proxy (access.log exportado desde Docker)</label>
+          <input id="nginxFiles" type="file" accept=".log,.txt" multiple />
+          <div class="note">Formato recomendado de <span class="kbd">log_format</span>: incluye <span class="kbd">$time_local</span>, <span class="kbd">$status</span> y opcional <span class="kbd">$request_time</span>. También funciona con formato combinado estándar.</div>
+        </div>
+        <div>
+          <label>Logs de Laravel (storage/logs/*.log exportados)</label>
+          <input id="laravelFiles" type="file" accept=".log,.txt" multiple />
+          <div class="note">Se detectan líneas tipo <span class="kbd">[YYYY-MM-DD HH:MM:SS] ...</span>. Puedes ajustar el patrón de notificación abajo.</div>
+        </div>
+      </div>
+
+      <h2 style="margin-top:12px">2) Parámetros</h2>
+      <div class="row">
+        <div>
+          <label>Umbral de minuto "down" (proporción 5xx por minuto)</label>
+          <input id="downThreshold" type="number" min="0" max="1" step="0.05" value="0.5" />
+        </div>
+        <div>
+          <label>Mínimo de requests por minuto para evaluar</label>
+          <input id="minReqPerMin" type="number" min="1" step="1" value="1" />
+        </div>
+        <div>
+          <label>Regex de notificación (Laravel)</label>
+          <input id="notifRegex" type="text" value="FAULT_NOTIFIED|local\\.ERROR|production\\.ERROR|ALERT" />
+        </div>
+        <div>
+          <label>Zona horaria de salida</label>
+          <select id="tz">
+            <option value="local" selected>Local (del navegador)</option>
+            <option value="utc">UTC</option>
+          </select>
+        </div>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <button class="btn primary" id="analyzeBtn">Analizar</button>
+        <button class="btn" id="downloadBtn" disabled>Descargar reporte (JSON)</button>
+        <button class="btn ghost" id="clearBtn">Limpiar</button>
+        <div style="flex:2"></div>
+        <div id="status" class="note"></div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>3) Resultados (ISO 25023)</h2>
+      <div class="cards">
+        <div class="card">
+          <div class="muted small">RMa‑3‑G · Failure rate</div>
+          <div id="failureRate" class="metric">—</div>
+          <div id="density" class="note">Densidad: —</div>
+        </div>
+        <div class="card">
+          <div class="muted small">RAv‑1‑G · System availability</div>
+          <div id="availability" class="metric">—</div>
+          <div id="updown" class="note">—</div>
+        </div>
+        <div class="card">
+          <div class="muted small">RRe‑1‑G · Mean recovery time (MTTR)</div>
+          <div id="mttr" class="metric">—</div>
+          <div id="episodes" class="note">—</div>
+        </div>
+        <div class="card">
+          <div class="muted small">RFt‑3‑S · Mean fault notification time</div>
+          <div id="mfn" class="metric">—</div>
+          <div id="mfnP95" class="note">—</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>4) Episodios de caída (consecutivos por minuto)</h2>
+      <table id="episodesTable">
+        <thead>
+          <tr><th>#</th><th>Inicio</th><th>Fin</th><th>Duración (min)</th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+      <details>
+        <summary>¿Cómo se detecta un episodio?</summary>
+        <div class="note">Se agrupan minutos consecutivos donde <span class="kbd">(5xx / requests) ≥ umbral</span> y <span class="kbd">requests ≥ mínimo</span>. Cambia los parámetros y vuelve a analizar si lo necesitas.</div>
+      </details>
+    </section>
+
+    <section class="panel">
+      <h2>5) Minutos clasificados (up/down)</h2>
+      <table id="minutesTable">
+        <thead>
+          <tr><th>Minuto</th><th class="nowrap">Requests</th><th>5xx</th><th>%5xx</th><th>Estado</th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </section>
+
+    <footer>
+      Hecho para tu stack Docker · Nginx · Laravel — ejecuta 100% en el navegador.
+    </footer>
+  </main>
+
+<script>
+(function(){
+  const $ = (s) => document.querySelector(s);
+  const nginxInput = $('#nginxFiles');
+  const laravelInput = $('#laravelFiles');
+  const statusEl = $('#status');
+  const tzSel = $('#tz');
+
+  const monthMap = {Jan:0,Feb:1,Mar:2,Apr:3,May:4,Jun:5,Jul:6,Aug:7,Sep:8,Oct:9,Nov:10,Dec:11};
+
+  function parseNginxLine(line){
+    const t = line.match(/\[(\d{2})\/([A-Za-z]{3})\/(\d{4}):(\d{2}):(\d{2}):(\d{2})/);
+    if(!t) return null;
+    const [_, dd, mon, yyyy, HH, MM, SS] = t;
+    const d = new Date(Date.UTC(+yyyy, monthMap[mon], +dd, +HH, +MM, +SS));
+    const s = line.match(/"\s+(\d{3})\s+\d+/);
+    const status = s ? parseInt(s[1],10) : NaN;
+    const rtMatch = line.match(/\s(\d+(?:\.\d+)?)\s*$/);
+    const rt = rtMatch ? parseFloat(rtMatch[1]) : null;
+    return {date:d, status, rt};
+  }
+
+  function minuteKey(date){
+    return date.getUTCFullYear()+"-"+
+      String(date.getUTCMonth()+1).padStart(2,'0')+"-"+
+      String(date.getUTCDate()).padStart(2,'0')+" "+
+      String(date.getUTCHours()).padStart(2,'0')+":"+
+      String(date.getUTCMinutes()).padStart(2,'0');
+  }
+
+  function displayTime(d){
+    if(tzSel.value==='utc') return d.toISOString().slice(0,16).replace('T',' ')+"Z";
+    const y=d.getFullYear(), m=String(d.getMonth()+1).padStart(2,'0'), da=String(d.getDate()).padStart(2,'0');
+    const h=String(d.getHours()).padStart(2,'0'), mi=String(d.getMinutes()).padStart(2,'0');
+    return `${y}-${m}-${da} ${h}:${mi}`;
+  }
+
+  function parseLaravelLine(line){
+    const m = line.match(/\[(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})\]/);
+    if(!m) return null;
+    const d = new Date(Date.UTC(+m[1], +m[2]-1, +m[3], +m[4], +m[5], +m[6]));
+    return {date:d, line};
+  }
+
+  async function readFiles(fileList){
+    const texts = await Promise.all(Array.from(fileList||[]).map(f=>f.text()));
+    return texts.join('\n');
+  }
+
+  function percentile(arr, p){
+    if(!arr.length) return 0;
+    const a = arr.slice().sort((x,y)=>x-y);
+    const idx = Math.floor((a.length-1)*p);
+    return a[idx];
+  }
+
+  function minutesDiff(a,b){ return Math.round((b-a)/60000); }
+
+  function analyze(nginxText, laravelText, opts){
+    const lines = nginxText.split(/\n+/);
+    const minutes = new Map();
+    let total=0, errors=0;
+    for(const ln of lines){
+      const e = parseNginxLine(ln);
+      if(!e || isNaN(e.status)) continue;
+      total++;
+      if(e.status>=500) errors++;
+      const mk = minuteKey(e.date);
+      const cur = minutes.get(mk) || {req:0, err:0, firstDate:e.date};
+      cur.req++; if(e.status>=500) cur.err++;
+      if(e.date < cur.firstDate) cur.firstDate=e.date;
+      minutes.set(mk, cur);
+    }
+
+    const keys = Array.from(minutes.keys()).sort();
+    const rows = [];
+    let up=0, down=0;
+    for(const k of keys){
+      const {req,err,firstDate} = minutes.get(k);
+      const frac = req>0 ? err/req : 0;
+      const state = (req>=opts.minReq) && (frac >= opts.downThreshold) ? 'down' : 'up';
+      if(state==='down') down++; else up++;
+      rows.push({k, req, err, frac, state, firstDate});
+    }
+
+    const episodes=[];
+    let i=0;
+    while(i<rows.length){
+      if(rows[i].state==='down'){
+        const start = rows[i];
+        let j=i+1;
+        while(j<rows.length){
+          const prev = rows[j-1].firstDate, cur = rows[j].firstDate;
+          const consecutive = minutesDiff(prev, cur)===1;
+          if(rows[j].state==='down' && consecutive){ j++; } else break;
+        }
+        const end = rows[j-1];
+        const duration = Math.max(1, minutesDiff(start.firstDate, end.firstDate)+1);
+        episodes.push({start: start.firstDate, end: end.firstDate, duration});
+        i=j; continue;
+      }
+      i++;
+    }
+
+    const mttr = episodes.length ? (episodes.reduce((a,e)=>a+e.duration,0)/episodes.length) : 0;
+    const failureRatePct = total? (errors/total*100):0;
+    const densityPer10k = total? (errors*10000/total):0;
+    const availability = (up+down)>0 ? (up/(up+down))*100 : 100;
+
+    const notifRegex = new RegExp(opts.notifRegex);
+    const larLines = laravelText.split(/\n+/);
+    const notifTimes = [];
+    for(const ln of larLines){
+      if(!notifRegex.test(ln)) continue;
+      const m = parseLaravelLine(ln);
+      if(m) notifTimes.push(m.date);
+    }
+    notifTimes.sort((a,b)=>a-b);
+    const deltas=[];
+    let j=0;
+    for(const ep of episodes){
+      while(j<notifTimes.length && notifTimes[j] < ep.start) j++;
+      if(j<notifTimes.length){ deltas.push((notifTimes[j]-ep.start)/1000); j++; }
+    }
+    const meanNotif = deltas.length ? deltas.reduce((a,b)=>a+b,0)/deltas.length : 0;
+    const p95Notif = deltas.length ? percentile(deltas, 0.95) : 0;
+
+    return {
+      total, errors, failureRatePct, densityPer10k,
+      upMinutes:up, downMinutes:down, availabilityPct:availability,
+      episodes, mttr,
+      notification:{mean:meanNotif, p95:p95Notif, n:deltas.length},
+      minuteRows: rows
+    };
+  }
+
+  function renderReport(rep){
+    $('#failureRate').textContent = `${rep.failureRatePct.toFixed(3)}%`;
+    $('#density').textContent = `Densidad: ${rep.densityPer10k.toFixed(2)} por 10k (err=${rep.errors} / total=${rep.total})`;
+    $('#availability').textContent = `${rep.availabilityPct.toFixed(2)}%`;
+    $('#updown').textContent = `up=${rep.upMinutes} min · down=${rep.downMinutes} min · total=${rep.upMinutes+rep.downMinutes} min`;
+    $('#mttr').textContent = `${rep.mttr.toFixed(2)} min`;
+    $('#episodes').textContent = `episodios=${rep.episodes.length}`;
+    if(rep.notification.n>0){
+      $('#mfn').textContent = `${rep.notification.mean.toFixed(1)} s`;
+      $('#mfnP95').textContent = `p95=${rep.notification.p95.toFixed(1)} s · n=${rep.notification.n}`;
+    } else {
+      $('#mfn').textContent = `—`;
+      $('#mfnP95').textContent = 'Sin coincidencias de notificación en los logs de Laravel';
+    }
+
+    const etb = document.querySelector('#episodesTable tbody'); etb.innerHTML='';
+    rep.episodes.forEach((e, idx)=>{
+      const tr = document.createElement('tr');
+      const s = displayTime(e.start), en = displayTime(e.end);
+      tr.innerHTML = `<td>${idx+1}</td><td>${s}</td><td>${en}</td><td>${e.duration}</td>`;
+      etb.appendChild(tr);
+    });
+
+    const mtb = document.querySelector('#minutesTable tbody'); mtb.innerHTML='';
+    rep.minuteRows.forEach(r=>{
+      const tr = document.createElement('tr');
+      const d = displayTime(r.firstDate);
+      const pct = (r.frac*100).toFixed(1)+'%';
+      const badge = r.state==='down'?'<span class="pill" style="border-color:#5b2530;color:#ffb4c2;background:#2a0e14">down</span>':'<span class="pill" style="border-color:#1e3a2f;color:#a7f3d0;background:#0b1f18">up</span>';
+      tr.innerHTML = `<td>${d}</td><td>${r.req}</td><td>${r.err}</td><td>${pct}</td><td>${badge}</td>`;
+      mtb.appendChild(tr);
+    });
+  }
+
+  async function handleAnalyze(){
+    document.querySelector('#downloadBtn').disabled = true;
+    statusEl.textContent = 'Leyendo archivos…';
+    const nginxText = await readFiles(nginxInput.files);
+    const laravelText = await readFiles(laravelInput.files);
+    statusEl.textContent = 'Procesando…';
+
+    const opts = {
+      downThreshold: parseFloat(document.querySelector('#downThreshold').value||'0.5'),
+      minReq: parseInt(document.querySelector('#minReqPerMin').value||'1',10),
+      notifRegex: document.querySelector('#notifRegex').value||'FAULT_NOTIFIED|local\\.ERROR'
+    };
+
+    const rep = analyze(nginxText, laravelText, opts);
+    renderReport(rep);
+
+    const blob = new Blob([JSON.stringify({params:opts, report:rep}, null, 2)], {type:'application/json'});
+    const url = URL.createObjectURL(blob);
+    const dl = document.querySelector('#downloadBtn'); dl.disabled=false; dl.onclick=()=>{
+      const a = document.createElement('a'); a.href=url; a.download='iso25023-fiabilidad-report.json'; a.click();
+      setTimeout(()=>URL.revokeObjectURL(url), 2000);
+    };
+    statusEl.textContent = 'Listo ✅';
+  }
+
+  document.querySelector('#analyzeBtn').addEventListener('click', handleAnalyze);
+  document.querySelector('#clearBtn').addEventListener('click', ()=>{
+    nginxInput.value = '';
+    laravelInput.value = '';
+    document.querySelector('#minutesTable tbody').innerHTML='';
+    document.querySelector('#episodesTable tbody').innerHTML='';
+    ['failureRate','density','availability','updown','mttr','episodes','mfn','mfnP95'].forEach(id=>document.querySelector('#'+id).textContent='—');
+    document.querySelector('#downloadBtn').disabled = true;
+    statusEl.textContent = '';
+  });
+})();
+</script>
+</body>
+</html>
